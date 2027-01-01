@@ -19,11 +19,42 @@ local function tmux_active()
   return has_env("TMUX")
 end
 
-local function tmux_client_term()
-  local out = vim.fn.system({ "tmux", "display-message", "-p", "#{client_termname}" })
+local function tmux_query(format)
+  local args = { "tmux", "display-message", "-p" }
+  if has_env("TMUX_PANE") then
+    vim.list_extend(args, { "-t", vim.env.TMUX_PANE })
+  end
+  args[#args + 1] = format
+  local out = vim.fn.system(args)
   if vim.v.shell_error == 0 then
     return vim.trim(out)
   end
+end
+
+local function tmux_client_term()
+  return tmux_query("#{client_termname}")
+end
+
+-- True when tmux itself draws sixel (tmux 3.8 with sixel support) and the
+-- attached client advertised sixel. Plain sixels then go straight to tmux.
+local function tmux_sixel_native()
+  if not tmux_active() then
+    return false
+  end
+  local out = tmux_query("#{sixel_support}|#{client_termfeatures}")
+  if not out then
+    return false
+  end
+  local support, features = out:match("^([^|]*)|(.*)$")
+  if support ~= "1" or not features then
+    return false
+  end
+  for feature in features:gmatch("[^,]+") do
+    if feature == "sixel" then
+      return true
+    end
+  end
+  return false
 end
 
 local function is_kitty_name(name)
@@ -39,21 +70,27 @@ end
 -- Graphics protocol of the outer terminal: "kitty", "sixel", or nil.
 -- foot and other sixel terminals have no kitty graphics support.
 local function image_protocol()
-  if has_env("KITTY_WINDOW_ID") or has_env("GHOSTTY_RESOURCES_DIR") or has_env("WEZTERM_PANE") then
-    return "kitty"
-  end
-  if is_kitty_name(vim.env.TERM) or is_kitty_name(vim.env.TERM_PROGRAM) then
-    return "kitty"
-  end
+  -- Under tmux the attached client is what draws, not the pane's TERM or
+  -- variables inherited from wherever the tmux server started.
   local client = tmux_active() and (tmux_client_term() or "") or ""
   if is_kitty_name(client) then
     return "kitty"
   end
-  for _, name in ipairs({ vim.env.TERM or "", vim.env.TERM_PROGRAM or "", client }) do
-    name = name:lower()
-    if name:find("foot", 1, true) or name:find("sixel", 1, true) then
-      return "sixel"
-    end
+  local function is_sixel_name(name)
+    name = (name or ""):lower()
+    return name:find("foot", 1, true) ~= nil or name:find("sixel", 1, true) ~= nil
+  end
+  if is_sixel_name(client) then
+    return "sixel"
+  end
+  if is_sixel_name(vim.env.TERM) or is_sixel_name(vim.env.TERM_PROGRAM) then
+    return "sixel"
+  end
+  if is_kitty_name(vim.env.TERM) or is_kitty_name(vim.env.TERM_PROGRAM) then
+    return "kitty"
+  end
+  if has_env("KITTY_WINDOW_ID") or has_env("GHOSTTY_RESOURCES_DIR") or has_env("WEZTERM_PANE") then
+    return "kitty"
   end
   local ok, image = pcall(require, "snacks.image")
   if ok and type(image.supports_terminal) == "function" then
@@ -68,14 +105,9 @@ end
 -- outer terminal.
 local function cell_size()
   if tmux_active() then
-    local out = vim.fn.system({
-      "tmux",
-      "display-message",
-      "-p",
-      "#{client_cell_width}x#{client_cell_height}",
-    })
-    if vim.v.shell_error == 0 then
-      local w, h = vim.trim(out):match("^(%d+)x(%d+)$")
+    local out = tmux_query("#{client_cell_width}x#{client_cell_height}")
+    if out then
+      local w, h = out:match("^(%d+)x(%d+)$")
       w, h = tonumber(w), tonumber(h)
       if w and h and w > 0 and h > 0 then
         return w, h
@@ -115,16 +147,67 @@ local function cell_size()
   return 9, 18
 end
 
-local function tmux_passthrough_toggle(on)
+local function tmux_target()
+  if has_env("TMUX_PANE") then
+    return { "-t", vim.env.TMUX_PANE }
+  end
+  return {}
+end
+
+-- Return the pane-local option value, or nil when the option is unset.
+local function tmux_pane_option(name)
+  local args = { "tmux", "show-options", "-p", "-v" }
+  vim.list_extend(args, tmux_target())
+  args[#args + 1] = name
+  local out = vim.fn.system(args)
+  if vim.v.shell_error ~= 0 then
+    return nil
+  end
+  return vim.trim(out)
+end
+
+local function tmux_global_option(name)
+  local out = vim.fn.system({ "tmux", "show-options", "-g", "-v", name })
+  if vim.v.shell_error ~= 0 then
+    return nil
+  end
+  return vim.trim(out)
+end
+
+-- Enable pane passthrough only when it is effectively off. Returns the
+-- original pane-local value (nil = unset) when this call changed it, or false
+-- when nothing had to change.
+local function tmux_passthrough_enable()
   if not tmux_active() then
+    return false
+  end
+  local pane = tmux_pane_option("allow-passthrough")
+  local effective = pane
+  if effective == nil or effective == "" then
+    effective = tmux_global_option("allow-passthrough")
+  end
+  if effective == "on" or effective == "all" then
+    return false
+  end
+  local args = { "tmux", "set", "-p" }
+  vim.list_extend(args, tmux_target())
+  vim.list_extend(args, { "allow-passthrough", "on" })
+  vim.fn.system(args)
+  return pane or ""
+end
+
+local function tmux_passthrough_restore(original)
+  if original == false or not tmux_active() then
     return
   end
-  if on then
-    vim.fn.system({ "tmux", "set", "-p", "allow-passthrough", "on" })
+  local args = { "tmux", "set", original == "" and "-pu" or "-p" }
+  vim.list_extend(args, tmux_target())
+  if original == "" then
+    args[#args + 1] = "allow-passthrough"
   else
-    -- Restore the pane-local default (unset) instead of leaving passthrough on.
-    vim.fn.system({ "tmux", "set", "-pu", "allow-passthrough" })
+    vim.list_extend(args, { "allow-passthrough", original })
   end
+  pcall(vim.fn.system, args)
 end
 
 -- Wrap a frame for tmux passthrough (every ESC must be doubled inside DCS).
@@ -136,14 +219,45 @@ local function for_terminal(frame, tmux)
 end
 
 local function send_to_terminal(state, frame)
-  local data = for_terminal(frame, state.tmux)
+  local data = for_terminal(frame, state.wrap)
   if vim.api.nvim_ui_send then
-    vim.api.nvim_ui_send(data)
+    local ok, err = pcall(vim.api.nvim_ui_send, data)
+    if not ok and not state.send_err then
+      state.send_err = true
+      vim.notify("nnnyaz relay: " .. tostring(err), vim.log.levels.WARN)
+    end
   else
     pcall(function()
       io.stdout:write(data)
       io.stdout:flush()
     end)
+  end
+end
+
+-- Send accumulated frames in one call. A big image is ~1900 kitty frames;
+-- sending each frame separately floods libuv with nvim_ui_send calls, so
+-- batching keeps the UI responsive and avoids crashing in tmux.
+local MAX_BATCH_FRAMES = 16
+
+local function flush_terminal(state)
+  local pending = state.pending
+  if not pending or #pending == 0 then
+    state.pending = nil
+    return
+  end
+  state.pending = nil
+  send_to_terminal(state, table.concat(pending))
+end
+
+local function emit(state, frame)
+  local pending = state.pending
+  if not pending then
+    pending = {}
+    state.pending = pending
+  end
+  pending[#pending + 1] = frame
+  if #pending >= MAX_BATCH_FRAMES then
+    flush_terminal(state)
   end
 end
 
@@ -159,35 +273,43 @@ local function earliest(buf, a, b)
 end
 
 local function push_frames(buf, chunk)
-  buf = buf .. chunk
+  local data = buf .. chunk
   local events = {}
+  -- Move a cursor through the buffer instead of rebuilding it for every
+  -- frame; the old version copied the whole remaining image per frame.
+  local pos = 1
+  local kitty_start = ESC .. "_G"
+  local sixel_start = ESC .. "7"
   while true do
-    local kind, start = earliest(buf, ESC .. "_G", ESC .. "7")
-    if not start then
-      -- Keep a trailing ESC, which may be the start of the next frame.
-      buf = buf:sub(-1) == ESC and ESC or ""
-      break
-    end
-    if start > 1 then
-      buf = buf:sub(start)
-    end
-    if kind == ESC .. "_G" then
-      local finish = buf:find(ESC .. "\\", 4, true)
-      if not finish then
-        break
-      end
-      events[#events + 1] = { kind = "kitty", data = buf:sub(1, finish + 1) }
-      buf = buf:sub(finish + 2)
+    local pk = data:find(kitty_start, pos, true)
+    local ps = data:find(sixel_start, pos, true)
+    local start, kind
+    if pk and ps then
+      kind, start = (pk < ps) and "kitty" or "sixel", math.min(pk, ps)
+    elseif pk then
+      kind, start = "kitty", pk
+    elseif ps then
+      kind, start = "sixel", ps
     else
-      local finish = buf:find(ESC .. "8", 3, true)
+      local tail = data:sub(pos)
+      return events, (tail:sub(-1) == ESC and ESC or "")
+    end
+    if kind == "kitty" then
+      local finish = data:find(ESC .. "\\", start + 3, true)
       if not finish then
-        break
+        return events, data:sub(start)
       end
-      events[#events + 1] = { kind = "sixel", data = buf:sub(1, finish + 1) }
-      buf = buf:sub(finish + 2)
+      events[#events + 1] = { kind = "kitty", data = data:sub(start, finish + 1) }
+      pos = finish + 2
+    else
+      local finish = data:find(ESC .. "8", start + 2, true)
+      if not finish then
+        return events, data:sub(start)
+      end
+      events[#events + 1] = { kind = "sixel", data = data:sub(start, finish + 1) }
+      pos = finish + 2
     end
   end
-  return events, buf
 end
 
 local function parse_control(frame)
@@ -202,7 +324,9 @@ end
 
 local function relay_ack(state, id)
   if state.client and not state.client:is_closing() then
-    state.client:write("A" .. id .. "\n")
+    pcall(function()
+      state.client:write("A" .. id .. "\n")
+    end)
   end
 end
 
@@ -210,15 +334,17 @@ end
 local function relay_frame(state, frame)
   local kv = parse_control(frame)
   local id = tonumber(kv.i)
-  send_to_terminal(state, frame)
+  emit(state, frame)
 
   if kv.d then
-    -- Image deletion (d=1,i=id, or d=I for all).
-    if kv.d == "I" then
+    -- Image deletion (d=i/d=I with image id, or d=A for all).
+    if kv.d == "A" then
       state.images = {}
     elseif id then
       state.images[id] = nil
     end
+    -- Flush so the delete reaches the terminal before new placeholders.
+    flush_terminal(state)
     return
   end
 
@@ -229,11 +355,13 @@ local function relay_frame(state, frame)
   if kv.m then
     -- Continuation chunks only carry m=; ack once the last chunk is sent.
     if kv.m == "0" and state.tx_id then
+      flush_terminal(state)
       relay_ack(state, state.tx_id)
       state.tx_id = nil
     end
   elseif kv.a == "T" and id then
     -- Single-frame transmit without an m flag.
+    flush_terminal(state)
     relay_ack(state, id)
     state.tx_id = nil
   end
@@ -248,7 +376,10 @@ local function relay_sixel(state, block)
   local translated = block:gsub(ESC .. "%[(%d+);(%d+)H", function(row, col)
     return ESC .. "[" .. (tonumber(row) + row_offset) .. ";" .. (tonumber(col) + col_offset) .. "H"
   end)
-  send_to_terminal(state, translated)
+  emit(state, translated)
+  -- Each strip is near tmux's DCS size limit (and each clear block can be
+  -- large), so never combine several sixel blocks into one tmux wrapper.
+  flush_terminal(state)
 
   if not block:find(ESC .. "P", 1, true) then
     -- Clear block: no sixel left on screen.
@@ -259,12 +390,21 @@ local function relay_sixel(state, block)
   local row, col = translated:match(ESC .. "%[(%d+);(%d+)H")
   if px_w and row then
     local cw, ch = state.cell_w or 9, state.cell_h or 18
-    state.sixel = {
-      row = tonumber(row),
-      col = tonumber(col),
-      width = math.max(1, math.ceil(tonumber(px_w) / cw)),
-      height = math.max(1, math.ceil(tonumber(px_h) / ch)),
-    }
+    local sh = math.max(1, math.ceil(tonumber(px_h) / ch))
+    local sw = math.max(1, math.ceil(tonumber(px_w) / cw))
+    row, col = tonumber(row), tonumber(col)
+    local old = state.sixel
+    if old then
+      -- A tall image is sent as several horizontal strips; remember the
+      -- union so closing the float clears every strip.
+      local top = math.min(old.row, row)
+      local left = math.min(old.col, col)
+      local bottom = math.max(old.row + old.height, row + sh)
+      local right = math.max(old.col + old.width, col + sw)
+      state.sixel = { row = top, col = left, width = right - left, height = bottom - top }
+    else
+      state.sixel = { row = row, col = col, width = sw, height = sh }
+    end
   end
 end
 
@@ -277,6 +417,9 @@ local function relay_chunk(state, data)
     else
       relay_sixel(state, event.data)
     end
+  end
+  if not state.stopped then
+    flush_terminal(state)
   end
 end
 
@@ -298,7 +441,11 @@ local function relay_auth(state, data)
   state.authed = true
   if rest ~= "" then
     vim.schedule(function()
-      relay_chunk(state, rest)
+      local ok, err = pcall(relay_chunk, state, rest)
+      if not ok and not state.err_shown then
+        state.err_shown = true
+        vim.notify("nnnyaz relay: " .. tostring(err), vim.log.levels.ERROR)
+      end
     end)
   end
 end
@@ -316,7 +463,15 @@ local function start_relay(state)
         return
       end
       local client = uv.new_tcp()
-      server:accept(client)
+      local ok_accept, accept_err = pcall(function()
+        server:accept(client)
+      end)
+      if not ok_accept then
+        pcall(function()
+          client:close()
+        end)
+        return
+      end
       state.client = client
       -- Close the server after the single client connects.
       if state.server and not state.server:is_closing() then
@@ -331,10 +486,19 @@ local function start_relay(state)
           return
         end
         vim.schedule(function()
-          if not state.authed then
-            relay_auth(state, data)
-          else
-            relay_chunk(state, data)
+          if state.stopped then
+            return
+          end
+          local ok, err = pcall(function()
+            if not state.authed then
+              relay_auth(state, data)
+            else
+              relay_chunk(state, data)
+            end
+          end)
+          if not ok and not state.err_shown then
+            state.err_shown = true
+            vim.notify("nnnyaz relay: " .. tostring(err), vim.log.levels.ERROR)
           end
         end)
       end)
@@ -363,6 +527,9 @@ end
 
 -- Free every image id still on the outer terminal and close the sockets.
 local function stop_relay(state)
+  state.stopped = true
+  state.pending = nil
+  state.buf = ""
   -- nnnyaz has usually closed the socket already, so send the delete frames
   -- to the outer terminal directly for every image id still on screen.
   if state.authed then
@@ -396,8 +563,9 @@ local function stop_relay(state)
   end
   state.client = nil
   state.server = nil
-  if state.tmux then
-    pcall(tmux_passthrough_toggle, false)
+  if state.passthrough_original ~= nil then
+    pcall(tmux_passthrough_restore, state.passthrough_original)
+    state.passthrough_original = nil
   end
 end
 
@@ -422,7 +590,13 @@ function M.open()
   if relay_on then
     state.proto = proto
     if state.tmux then
-      tmux_passthrough_toggle(true)
+      -- tmux 3.8 draws sixel itself, so foot needs neither passthrough nor
+      -- wrapping. Kitty graphics and old tmux sixel builds still wrap.
+      state.native_sixel = proto == "sixel" and tmux_sixel_native()
+      state.wrap = not state.native_sixel
+      if state.wrap then
+        state.passthrough_original = tmux_passthrough_enable()
+      end
     end
     local cw, ch = cell_size()
     state.cell_w, state.cell_h = cw, ch
@@ -432,6 +606,23 @@ function M.open()
       NNNYAZ_GRAPHICS_TOKEN = state.token,
       NNNYAZ_CELL_SIZE = cw .. "x" .. ch,
     }
+    if proto == "kitty" then
+      -- The nnnyaz child sees TERM=xterm-256color from Neovim's terminal, so
+      -- tell it directly when the outer terminal supports local file reads.
+      local names = table.concat({
+        state.tmux and (tmux_client_term() or "") or "",
+        vim.env.TERM or "",
+        vim.env.TERM_PROGRAM or "",
+      }, " "):lower()
+      if
+        names:find("ghostty", 1, true)
+        or names:find("kitty", 1, true)
+        or has_env("GHOSTTY_RESOURCES_DIR")
+        or has_env("KITTY_WINDOW_ID")
+      then
+        env.NNNYAZ_FILE_TRANSFER = "1"
+      end
+    end
   end
 
   local buf = vim.api.nvim_create_buf(false, true)
